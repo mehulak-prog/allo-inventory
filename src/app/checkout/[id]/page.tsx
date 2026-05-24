@@ -12,44 +12,28 @@ interface Reservation {
     expiresAt: string;
 }
 
-export default function CheckoutPage({ params }: { params: Promise<{ id: string }> }) {
+export default function CheckoutPage() {
     const router = useRouter();
-    const [reservationId, setReservationId] = useState<string>("");
-    const [reservation, setReservation] = useState<Reservation | null>(null);
+    const [reservations, setReservations] = useState<Reservation[]>([]);
     const [timeLeft, setTimeLeft] = useState<number>(0);
-    const [loading, setLoading] = useState(true);
     const [actionLoading, setActionLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [status, setStatus] = useState<"pending" | "confirmed" | "released" | "expired">("pending");
 
     useEffect(() => {
-        params.then((p) => setReservationId(p.id));
-    }, []);
-
-    useEffect(() => {
-        if (!reservationId) return;
-        fetchReservation();
-    }, [reservationId]);
-
-    const fetchReservation = async () => {
-        try {
-            const res = await fetch(`/api/reservations/${reservationId}`);
-            if (!res.ok) {
-                setError("Reservation not found");
-                return;
-            }
-            const data = await res.json();
-            setReservation(data);
-            setStatus(data.status.toLowerCase());
-            const exp = new Date(data.expiresAt).getTime();
-            const now = Date.now();
-            setTimeLeft(Math.max(0, Math.floor((exp - now) / 1000)));
-        } catch (e) {
-            setError("Failed to load reservation");
-        } finally {
-            setLoading(false);
+        const stored = sessionStorage.getItem("reservations");
+        if (!stored) {
+            router.push("/");
+            return;
         }
-    };
+        const data: Reservation[] = JSON.parse(stored);
+        setReservations(data);
+
+        // Use earliest expiry as the countdown
+        const earliest = Math.min(...data.map((r) => new Date(r.expiresAt).getTime()));
+        const now = Date.now();
+        setTimeLeft(Math.max(0, Math.floor((earliest - now) / 1000)));
+    }, []);
 
     useEffect(() => {
         if (status !== "pending") return;
@@ -73,19 +57,28 @@ export default function CheckoutPage({ params }: { params: Promise<{ id: string 
         setActionLoading(true);
         setError(null);
         try {
-            const res = await fetch(`/api/reservations/${reservationId}/confirm`, {
-                method: "POST",
-            });
-            const data = await res.json();
-            if (res.status === 410) {
-                setError("❌ Reservation has expired. Your hold was released.");
+            const results = await Promise.all(
+                reservations.map((r) =>
+                    fetch(`/api/reservations/${r.id}/confirm`, { method: "POST" }).then((res) =>
+                        res.json().then((data) => ({ ok: res.ok, status: res.status, data }))
+                    )
+                )
+            );
+
+            const expired = results.find((r) => r.status === 410);
+            if (expired) {
+                setError("❌ One or more reservations have expired.");
                 setStatus("expired");
                 return;
             }
-            if (!res.ok) {
-                setError(data.error || "Failed to confirm");
+
+            const failed = results.find((r) => !r.ok);
+            if (failed) {
+                setError(failed.data.error || "Failed to confirm one or more items.");
                 return;
             }
+
+            sessionStorage.removeItem("reservations");
             setStatus("confirmed");
         } catch (e) {
             setError("Something went wrong.");
@@ -98,14 +91,12 @@ export default function CheckoutPage({ params }: { params: Promise<{ id: string 
         setActionLoading(true);
         setError(null);
         try {
-            const res = await fetch(`/api/reservations/${reservationId}/release`, {
-                method: "POST",
-            });
-            if (!res.ok) {
-                const data = await res.json();
-                setError(data.error || "Failed to cancel");
-                return;
-            }
+            await Promise.all(
+                reservations.map((r) =>
+                    fetch(`/api/reservations/${r.id}/release`, { method: "POST" })
+                )
+            );
+            sessionStorage.removeItem("reservations");
             setStatus("released");
         } catch (e) {
             setError("Something went wrong.");
@@ -120,25 +111,9 @@ export default function CheckoutPage({ params }: { params: Promise<{ id: string 
         return `${m}:${s}`;
     };
 
-    if (loading) {
-        return (
-            <div className="min-h-screen flex items-center justify-center bg-gray-950">
-                <div className="text-white text-xl animate-pulse">Loading reservation...</div>
-            </div>
-        );
-    }
-
-    if (error && !reservation) {
-        return (
-            <div className="min-h-screen flex items-center justify-center bg-gray-950">
-                <div className="text-red-400 text-xl">{error}</div>
-            </div>
-        );
-    }
-
     return (
         <main className="min-h-screen bg-gray-950 text-white flex flex-col items-center justify-center px-4">
-            <div className="w-full max-w-md">
+            <div className="w-full max-w-lg">
                 <button
                     onClick={() => router.push("/")}
                     className="text-blue-400 hover:text-blue-300 text-sm mb-6 flex items-center gap-1"
@@ -151,15 +126,28 @@ export default function CheckoutPage({ params }: { params: Promise<{ id: string 
                         <span className="text-4xl">⚽</span>
                         <div>
                             <h1 className="text-xl font-bold">Checkout</h1>
-                            <p className="text-gray-400 text-sm">Complete your purchase</p>
+                            <p className="text-gray-400 text-sm">Review and confirm your order</p>
                         </div>
                     </div>
 
-                    {reservation && (
-                        <div className="bg-gray-800 rounded-xl p-4 mb-6">
-                            <h2 className="font-semibold text-white">{reservation.productName}</h2>
-                            <p className="text-gray-400 text-sm mt-1">Warehouse: {reservation.warehouseName}</p>
-                            <p className="text-gray-400 text-sm">Quantity: {reservation.quantity}</p>
+                    {/* Order Summary */}
+                    {reservations.length > 0 && status === "pending" && (
+                        <div className="bg-gray-800 rounded-xl p-4 mb-6 space-y-2">
+                            <h2 className="text-sm font-bold text-gray-400 uppercase mb-3">Order Summary</h2>
+                            {reservations.map((r) => (
+                                <div key={r.id} className="flex justify-between items-center">
+                                    <div>
+                                        <p className="text-white text-sm font-semibold">{r.productName}</p>
+                                        <p className="text-gray-400 text-xs">{r.warehouseName}</p>
+                                    </div>
+                                    <span className="text-white text-sm font-bold">x{r.quantity}</span>
+                                </div>
+                            ))}
+                            <div className="border-t border-gray-700 pt-2 mt-2">
+                                <p className="text-gray-400 text-xs">
+                                    Total items: {reservations.reduce((sum, r) => sum + r.quantity, 0)}
+                                </p>
+                            </div>
                         </div>
                     )}
 
@@ -201,7 +189,7 @@ export default function CheckoutPage({ params }: { params: Promise<{ id: string 
                         <div className="text-center py-6">
                             <div className="text-6xl mb-4">🎉</div>
                             <h2 className="text-2xl font-bold text-green-400">Purchase Confirmed!</h2>
-                            <p className="text-gray-400 mt-2">Your order has been placed successfully. Vamos! 🐐</p>
+                            <p className="text-gray-400 mt-2">Your order has been placed. Vamos! 🐐</p>
                             <button
                                 onClick={() => router.push("/")}
                                 className="mt-6 bg-blue-600 hover:bg-blue-500 text-white font-bold py-3 px-6 rounded-xl transition-colors"
@@ -214,8 +202,8 @@ export default function CheckoutPage({ params }: { params: Promise<{ id: string 
                     {status === "released" && (
                         <div className="text-center py-6">
                             <div className="text-6xl mb-4">😔</div>
-                            <h2 className="text-2xl font-bold text-gray-400">Reservation Cancelled</h2>
-                            <p className="text-gray-500 mt-2">Your hold has been released. Stock is available again.</p>
+                            <h2 className="text-2xl font-bold text-gray-400">Order Cancelled</h2>
+                            <p className="text-gray-500 mt-2">All holds released. Stock is available again.</p>
                             <button
                                 onClick={() => router.push("/")}
                                 className="mt-6 bg-blue-600 hover:bg-blue-500 text-white font-bold py-3 px-6 rounded-xl transition-colors"
@@ -228,7 +216,7 @@ export default function CheckoutPage({ params }: { params: Promise<{ id: string 
                     {status === "expired" && (
                         <div className="text-center py-6">
                             <div className="text-6xl mb-4">⏰</div>
-                            <h2 className="text-2xl font-bold text-red-400">Reservation Expired</h2>
+                            <h2 className="text-2xl font-bold text-red-400">Reservations Expired</h2>
                             <p className="text-gray-500 mt-2">Your 10-minute hold has ended. Please try again.</p>
                             <button
                                 onClick={() => router.push("/")}
